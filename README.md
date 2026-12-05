@@ -26,3 +26,10 @@ go run . -utf8
 ```
 
 This decodes UTF-8 bytes in DNS labels; it does not convert IDNA/Punycode names.
+
+Use `-ip` to print discovered hosts with their IPv4 and IPv6 addresses in
+`/etc/hosts` format (`IP address hostname`):
+
+```sh
+go run . -ip
+```

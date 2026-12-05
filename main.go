@@ -31,6 +31,7 @@ func main() {
 	timeout := flag.Duration("timeout", time.Second, "maximum time to wait for each mDNS query")
 	domain := flag.String("domain", "local.", "DNS-SD domain to browse")
 	decodeUTF8 := flag.Bool("utf8", false, "show UTF-8 encoded host labels as Unicode")
+	showIPs := flag.Bool("ip", false, "show host IP addresses in /etc/hosts format")
 	flag.Parse()
 
 	if *timeout <= 0 {
@@ -38,13 +39,30 @@ func main() {
 		os.Exit(2)
 	}
 
-	names, err := discover(*domain, *timeout)
+	names, addresses, err := discover(*domain, *timeout, *showIPs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mDNS discovery failed:", err)
 		os.Exit(1)
 	}
 	if len(names) == 0 {
 		fmt.Println("No mDNS names found.")
+		return
+	}
+
+	if *showIPs {
+		lines, err := formatHostEntries(addresses, *decodeUTF8)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "could not decode mDNS name:", err)
+			os.Exit(1)
+		}
+		if len(lines) == 0 {
+			fmt.Println("No mDNS IP addresses found.")
+			return
+		}
+		fmt.Println("mDNS hosts:")
+		for _, line := range lines {
+			fmt.Println(line)
+		}
 		return
 	}
 
@@ -83,10 +101,10 @@ func decodeUTF8DNSName(name string) (string, error) {
 	return strings.Join(labels, ".") + ".", nil
 }
 
-func discover(domain string, timeout time.Duration) ([]string, error) {
+func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, map[string][]net.IP, error) {
 	sockets, err := openMulticastSockets()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer closeSockets(sockets)
 
@@ -100,7 +118,7 @@ func discover(domain string, timeout time.Duration) ([]string, error) {
 
 	serviceName := dns.Fqdn(serviceEnumeration + "." + strings.TrimSuffix(domain, "."))
 	if err := sendQuery(sockets, serviceName); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	serviceTypes := make(map[string]struct{})
@@ -115,7 +133,7 @@ func discover(domain string, timeout time.Duration) ([]string, error) {
 			}
 		}
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	names := make(map[string]struct{})
@@ -123,7 +141,7 @@ func discover(domain string, timeout time.Duration) ([]string, error) {
 		names[dns.Fqdn(serviceType+"."+strings.TrimSuffix(domain, "."))] = struct{}{}
 		queryName := dns.Fqdn(serviceType + "." + strings.TrimSuffix(domain, "."))
 		if err := sendQuery(sockets, queryName); err != nil {
-			return nil, fmt.Errorf("querying %s: %w", queryName, err)
+			return nil, nil, fmt.Errorf("querying %s: %w", queryName, err)
 		}
 	}
 
@@ -132,8 +150,11 @@ func discover(domain string, timeout time.Duration) ([]string, error) {
 		name := dns.Fqdn(serviceType + "." + strings.TrimSuffix(domain, "."))
 		serviceNames[strings.ToLower(name)] = struct{}{}
 	}
+	hosts := make(map[string]string)
+	addresses := make(map[string][]net.IP)
 	if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
-		for _, record := range allRecords(message) {
+		records := allRecords(message)
+		for _, record := range records {
 			switch rr := record.(type) {
 			case *dns.PTR:
 				if _, ok := serviceNames[dns.Fqdn(strings.ToLower(rr.Hdr.Name))]; ok {
@@ -141,12 +162,34 @@ func discover(domain string, timeout time.Duration) ([]string, error) {
 				}
 			case *dns.SRV:
 				if rr.Target != "." {
-					names[dns.Fqdn(rr.Target)] = struct{}{}
+					target := dns.Fqdn(rr.Target)
+					names[target] = struct{}{}
+					hosts[strings.ToLower(target)] = target
 				}
 			}
 		}
+		if includeIPs {
+			addAddressRecords(records, hosts, addresses)
+		}
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	if includeIPs {
+		for _, host := range hosts {
+			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+				if err := sendQueryType(sockets, host, qtype); err != nil {
+					return nil, nil, fmt.Errorf("querying %s for %s: %w", host, dns.TypeToString[qtype], err)
+				}
+			}
+		}
+		if len(hosts) > 0 {
+			if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
+				addAddressRecords(allRecords(message), hosts, addresses)
+			}); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	result := make([]string, 0, len(names))
@@ -154,7 +197,64 @@ func discover(domain string, timeout time.Duration) ([]string, error) {
 		result = append(result, name)
 	}
 	sort.Strings(result)
-	return result, nil
+	return result, addresses, nil
+}
+
+func addAddressRecords(records []dns.RR, hosts map[string]string, addresses map[string][]net.IP) {
+	for _, record := range records {
+		var ip net.IP
+		switch rr := record.(type) {
+		case *dns.A:
+			ip = rr.A
+		case *dns.AAAA:
+			ip = rr.AAAA
+		default:
+			continue
+		}
+
+		host, ok := hosts[strings.ToLower(dns.Fqdn(record.Header().Name))]
+		if !ok {
+			continue
+		}
+		for _, existing := range addresses[host] {
+			if existing.Equal(ip) {
+				ip = nil
+				break
+			}
+		}
+		if ip != nil {
+			addresses[host] = append(addresses[host], append(net.IP(nil), ip...))
+		}
+	}
+}
+
+func formatHostEntries(addresses map[string][]net.IP, decodeUTF8 bool) ([]string, error) {
+	hosts := make([]string, 0, len(addresses))
+	for host := range addresses {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+
+	var lines []string
+	for _, host := range hosts {
+		name := host
+		if decodeUTF8 {
+			decoded, err := decodeUTF8DNSName(name)
+			if err != nil {
+				return nil, err
+			}
+			name = decoded
+		}
+		name = strings.TrimSuffix(name, ".")
+		ips := append([]net.IP(nil), addresses[host]...)
+		sort.Slice(ips, func(i, j int) bool {
+			return ips[i].String() < ips[j].String()
+		})
+		for _, ip := range ips {
+			lines = append(lines, ip.String()+" "+name)
+		}
+	}
+	return lines, nil
 }
 
 func openMulticastSockets() ([]multicastSocket, error) {
@@ -242,7 +342,11 @@ func receive(socket multicastSocket, messages chan<- *dns.Msg, readErrors chan<-
 }
 
 func sendQuery(sockets []multicastSocket, name string) error {
-	packet, err := buildQuery(name)
+	return sendQueryType(sockets, name, dns.TypePTR)
+}
+
+func sendQueryType(sockets []multicastSocket, name string, qtype uint16) error {
+	packet, err := buildQueryType(name, qtype)
 	if err != nil {
 		return err
 	}
@@ -265,8 +369,12 @@ func sendQuery(sockets []multicastSocket, name string) error {
 }
 
 func buildQuery(name string) ([]byte, error) {
+	return buildQueryType(name, dns.TypePTR)
+}
+
+func buildQueryType(name string, qtype uint16) ([]byte, error) {
 	message := new(dns.Msg)
-	message.SetQuestion(dns.Fqdn(name), dns.TypePTR)
+	message.SetQuestion(dns.Fqdn(name), qtype)
 	message.Id = 0
 	message.RecursionDesired = false
 	packet, err := message.Pack()
