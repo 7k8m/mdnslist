@@ -77,3 +77,24 @@ func TestServiceTypeFromEnumeration(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeUTF8DNSName(t *testing.T) {
+	got, err := decodeUTF8DNSName(`\195\169.local.`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "é.local."; got != want {
+		t.Fatalf("decodeUTF8DNSName() = %q, want %q", got, want)
+	}
+}
+
+func TestDecodeUTF8DNSNameLeavesInvalidUTF8Escaped(t *testing.T) {
+	name := `\255.local.`
+	got, err := decodeUTF8DNSName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != name {
+		t.Fatalf("decodeUTF8DNSName() = %q, want unchanged %q", got, name)
+	}
+}

@@ -18,3 +18,11 @@ it or `-domain` to browse a different DNS-SD domain:
 ```sh
 go run . -timeout 3s -domain local.
 ```
+
+Use `-utf8` to display hostnames with UTF-8-encoded DNS labels as Unicode:
+
+```sh
+go run . -utf8
+```
+
+This decodes UTF-8 bytes in DNS labels; it does not convert IDNA/Punycode names.

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/miekg/dns"
 	"golang.org/x/net/ipv4"
@@ -29,6 +30,7 @@ type multicastSocket struct {
 func main() {
 	timeout := flag.Duration("timeout", time.Second, "maximum time to wait for each mDNS query")
 	domain := flag.String("domain", "local.", "DNS-SD domain to browse")
+	decodeUTF8 := flag.Bool("utf8", false, "show UTF-8 encoded host labels as Unicode")
 	flag.Parse()
 
 	if *timeout <= 0 {
@@ -48,8 +50,37 @@ func main() {
 
 	fmt.Println("mDNS names:")
 	for _, name := range names {
+		if *decodeUTF8 {
+			decoded, err := decodeUTF8DNSName(name)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "could not decode mDNS name:", err)
+				os.Exit(1)
+			}
+			name = decoded
+		}
 		fmt.Println(name)
 	}
+}
+
+func decodeUTF8DNSName(name string) (string, error) {
+	wire := make([]byte, 255)
+	end, err := dns.PackDomainName(name, wire, 0, nil, false)
+	if err != nil {
+		return "", fmt.Errorf("packing %q: %w", name, err)
+	}
+
+	var labels []string
+	for offset := 0; offset < end && wire[offset] != 0; {
+		length := int(wire[offset])
+		offset++
+		label := wire[offset : offset+length]
+		if !utf8.Valid(label) {
+			return name, nil
+		}
+		labels = append(labels, string(label))
+		offset += length
+	}
+	return strings.Join(labels, ".") + ".", nil
 }
 
 func discover(domain string, timeout time.Duration) ([]string, error) {
