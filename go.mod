@@ -1,4 +1,4 @@
-module deviceshere/mdnslist
+module github.com/7k8m/mdnslist
 
 go 1.24.0
 
