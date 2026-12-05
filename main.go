@@ -89,7 +89,7 @@ func main() {
 		return
 	}
 
-	fmt.Println("mDNS names:")
+	fmt.Println("# mDNS names:")
 	for _, name := range names {
 		if *decodeUTF8 {
 			decoded, err := decodeUTF8DNSName(name)
