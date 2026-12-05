@@ -20,12 +20,14 @@ go run . -timeout 3s -domain local.
 ```
 
 Use `-v6i` to browse over IPv6 multicast interfaces instead. Use `-v4i` to
-explicitly select the default IPv4 behavior. The options cannot be used
-together:
+explicitly select IPv4. Pass both options, or use `-v4v6i`, to browse over
+IPv4 and IPv6 multicast interfaces:
 
 ```sh
 go run . -v6i
 go run . -v4i
+go run . -v4i -v6i
+go run . -v4v6i
 ```
 
 Use `-utf8` to display hostnames with UTF-8-encoded DNS labels as Unicode:

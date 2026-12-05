@@ -31,21 +31,35 @@ type multicastSocket struct {
 	iface   *net.Interface
 }
 
+type multicastMode uint8
+
+const (
+	multicastIPv4 multicastMode = 1 << iota
+	multicastIPv6
+)
+
 func main() {
 	timeout := flag.Duration("timeout", time.Second, "maximum time to wait for each mDNS query")
 	domain := flag.String("domain", "local.", "DNS-SD domain to browse")
 	useIPv4 := flag.Bool("v4i", false, "use IPv4 multicast interfaces (default)")
 	useIPv6 := flag.Bool("v6i", false, "use IPv6 multicast interfaces")
+	useIPv4IPv6 := flag.Bool("v4v6i", false, "use both IPv4 and IPv6 multicast interfaces")
 	decodeUTF8 := flag.Bool("utf8", false, "show UTF-8 encoded host labels as Unicode")
 	showIPs := flag.Bool("ip", false, "show host IP addresses in /etc/hosts format")
 	showPorts := flag.Bool("port", false, "show resolved service IP addresses and ports")
 	flag.Parse()
 
-	useIPv6Mode, err := selectedIPv6Mode(*useIPv4, *useIPv6)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+	var requestedMode multicastMode
+	if *useIPv4 {
+		requestedMode |= multicastIPv4
 	}
+	if *useIPv6 {
+		requestedMode |= multicastIPv6
+	}
+	if *useIPv4IPv6 {
+		requestedMode |= multicastIPv4 | multicastIPv6
+	}
+	mode := selectedMulticastMode(requestedMode)
 	if *timeout <= 0 {
 		fmt.Fprintln(os.Stderr, "timeout must be greater than zero")
 		os.Exit(2)
@@ -55,7 +69,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	names, addresses, endpoints, err := discover(*domain, *timeout, *showIPs, *showPorts, useIPv6Mode)
+	names, addresses, endpoints, err := discover(*domain, *timeout, *showIPs, *showPorts, mode)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mDNS discovery failed:", err)
 		os.Exit(1)
@@ -113,11 +127,11 @@ func main() {
 	}
 }
 
-func selectedIPv6Mode(useIPv4, useIPv6 bool) (bool, error) {
-	if useIPv4 && useIPv6 {
-		return false, errors.New("-v4i and -v6i cannot be used together")
+func selectedMulticastMode(requested multicastMode) multicastMode {
+	if requested == 0 {
+		return multicastIPv4
 	}
-	return useIPv6, nil
+	return requested
 }
 
 func decodeUTF8DNSName(name string) (string, error) {
@@ -147,8 +161,8 @@ type serviceEndpoint struct {
 	port   uint16
 }
 
-func discover(domain string, timeout time.Duration, includeIPs, includePorts, useIPv6 bool) ([]string, map[string][]net.IP, map[serviceEndpoint]struct{}, error) {
-	sockets, err := openMulticastSockets(useIPv6)
+func discover(domain string, timeout time.Duration, includeIPs, includePorts bool, mode multicastMode) ([]string, map[string][]net.IP, map[serviceEndpoint]struct{}, error) {
+	sockets, err := openMulticastSockets(mode)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -384,62 +398,84 @@ func formatPortEntries(endpoints map[serviceEndpoint]struct{}, addresses map[str
 	return lines, nil
 }
 
-func openMulticastSockets(useIPv6 bool) ([]multicastSocket, error) {
+func openMulticastSockets(mode multicastMode) ([]multicastSocket, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return nil, fmt.Errorf("listing network interfaces: %w", err)
 	}
 
-	groupIP := mdnsGroup
-	network := "udp4"
-	if useIPv6 {
-		groupIP = mdnsGroupIPv6
-		network = "udp6"
-	}
-	group := &net.UDPAddr{IP: net.ParseIP(groupIP), Port: mdnsPort}
 	var sockets []multicastSocket
 	var openErrors []error
 	for _, iface := range interfaces {
-		hasAddress := hasIPv4Address
-		if useIPv6 {
-			hasAddress = hasIPv6Address
-		}
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 || !hasAddress(iface) {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 {
 			continue
 		}
-		conn, err := net.ListenMulticastUDP(network, &iface, group)
-		if err != nil {
-			openErrors = append(openErrors, fmt.Errorf("%s: %w", iface.Name, err))
-			continue
+
+		if mode&multicastIPv4 != 0 && hasIPv4Address(iface) {
+			socket, err := openMulticastSocket(&iface, multicastIPv4)
+			if err != nil {
+				openErrors = append(openErrors, fmt.Errorf("%s IPv4: %w", iface.Name, err))
+			} else {
+				sockets = append(sockets, socket)
+			}
 		}
-		socket := multicastSocket{conn: conn, iface: &iface}
-		var packetErr error
-		if useIPv6 {
-			socket.packet6 = ipv6.NewPacketConn(conn)
-			packetErr = socket.packet6.SetMulticastInterface(&iface)
-		} else {
-			socket.packet4 = ipv4.NewPacketConn(conn)
-			packetErr = socket.packet4.SetMulticastInterface(&iface)
+		if mode&multicastIPv6 != 0 && hasIPv6Address(iface) {
+			socket, err := openMulticastSocket(&iface, multicastIPv6)
+			if err != nil {
+				openErrors = append(openErrors, fmt.Errorf("%s IPv6: %w", iface.Name, err))
+			} else {
+				sockets = append(sockets, socket)
+			}
 		}
-		if packetErr != nil {
-			conn.Close()
-			openErrors = append(openErrors, fmt.Errorf("%s: %w", iface.Name, packetErr))
-			continue
-		}
-		sockets = append(sockets, socket)
 	}
 
 	if len(sockets) == 0 {
-		family := "IPv4"
-		if useIPv6 {
-			family = "IPv6"
-		}
+		family := multicastModeName(mode)
 		if len(openErrors) == 0 {
 			return nil, fmt.Errorf("no active %s multicast interfaces found", family)
 		}
 		return nil, fmt.Errorf("could not listen for mDNS on any interface: %w", errors.Join(openErrors...))
 	}
 	return sockets, nil
+}
+
+func multicastModeName(mode multicastMode) string {
+	if mode&(multicastIPv4|multicastIPv6) == (multicastIPv4 | multicastIPv6) {
+		return "IPv4 or IPv6"
+	}
+	if mode&multicastIPv6 != 0 {
+		return "IPv6"
+	}
+	return "IPv4"
+}
+
+func openMulticastSocket(iface *net.Interface, family multicastMode) (multicastSocket, error) {
+	groupIP := mdnsGroup
+	network := "udp4"
+	if family == multicastIPv6 {
+		groupIP = mdnsGroupIPv6
+		network = "udp6"
+	}
+	group := &net.UDPAddr{IP: net.ParseIP(groupIP), Port: mdnsPort}
+	conn, err := net.ListenMulticastUDP(network, iface, group)
+	if err != nil {
+		return multicastSocket{}, err
+	}
+
+	socket := multicastSocket{conn: conn, iface: iface}
+	var packetErr error
+	if family == multicastIPv6 {
+		socket.packet6 = ipv6.NewPacketConn(conn)
+		packetErr = socket.packet6.SetMulticastInterface(iface)
+	} else {
+		socket.packet4 = ipv4.NewPacketConn(conn)
+		packetErr = socket.packet4.SetMulticastInterface(iface)
+	}
+	if packetErr != nil {
+		conn.Close()
+		return multicastSocket{}, packetErr
+	}
+	return socket, nil
 }
 
 func hasIPv4Address(iface net.Interface) bool {
@@ -520,18 +556,15 @@ func sendQueryType(sockets []multicastSocket, name string, qtype uint16) error {
 		return err
 	}
 
-	groupIP := mdnsGroup
-	if sockets[0].packet6 != nil {
-		groupIP = mdnsGroupIPv6
-	}
-	group := &net.UDPAddr{IP: net.ParseIP(groupIP), Port: mdnsPort}
 	var sendErrors []error
 	sent := false
 	for _, socket := range sockets {
 		var err error
 		if socket.packet6 != nil {
+			group := &net.UDPAddr{IP: net.ParseIP(mdnsGroupIPv6), Port: mdnsPort}
 			_, err = socket.packet6.WriteTo(packet, &ipv6.ControlMessage{IfIndex: socket.iface.Index}, group)
 		} else {
+			group := &net.UDPAddr{IP: net.ParseIP(mdnsGroup), Port: mdnsPort}
 			_, err = socket.packet4.WriteTo(packet, &ipv4.ControlMessage{IfIndex: socket.iface.Index}, group)
 		}
 		if err != nil {

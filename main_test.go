@@ -7,28 +7,24 @@ import (
 	"github.com/miekg/dns"
 )
 
-func TestSelectedIPv6Mode(t *testing.T) {
+func TestSelectedMulticastMode(t *testing.T) {
 	tests := []struct {
 		name      string
-		useIPv4   bool
-		useIPv6   bool
-		wantIPv6  bool
-		wantError bool
+		requested multicastMode
+		want      multicastMode
 	}{
-		{name: "default is IPv4"},
-		{name: "explicit IPv4", useIPv4: true},
-		{name: "IPv6", useIPv6: true, wantIPv6: true},
-		{name: "conflicting options", useIPv4: true, useIPv6: true, wantError: true},
+		{name: "default is IPv4", want: multicastIPv4},
+		{name: "explicit IPv4", requested: multicastIPv4, want: multicastIPv4},
+		{name: "IPv6", requested: multicastIPv6, want: multicastIPv6},
+		{name: "IPv4 and IPv6", requested: multicastIPv4 | multicastIPv6, want: 3},
+		{name: "combined option", requested: 3, want: 3},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := selectedIPv6Mode(test.useIPv4, test.useIPv6)
-			if (err != nil) != test.wantError {
-				t.Fatalf("selectedIPv6Mode() error = %v, wantError %t", err, test.wantError)
-			}
-			if err == nil && got != test.wantIPv6 {
-				t.Fatalf("selectedIPv6Mode() = %t, want %t", got, test.wantIPv6)
+			got := selectedMulticastMode(test.requested)
+			if got != test.want {
+				t.Fatalf("selectedMulticastMode() = %d, want %d", got, test.want)
 			}
 		})
 	}
