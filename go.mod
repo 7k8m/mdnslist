@@ -1,6 +1,6 @@
 module github.com/7k8m/mdnslist
 
-go 1.24.0
+go 1.27.4
 
 require (
 	github.com/miekg/dns v1.1.62
