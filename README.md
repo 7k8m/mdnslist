@@ -33,3 +33,11 @@ Use `-ip` to print discovered hosts with their IPv4 and IPv6 addresses in
 ```sh
 go run . -ip
 ```
+
+Use `-port` to print resolved service addresses and ports followed by the
+service instance name. IPv6 addresses are bracketed for valid `host:port`
+formatting:
+
+```sh
+go run . -port
+```

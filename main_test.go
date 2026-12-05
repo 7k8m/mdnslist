@@ -69,6 +69,35 @@ func TestAddAddressRecordsForDiscoveredHosts(t *testing.T) {
 	}
 }
 
+func TestFormatPortEntries(t *testing.T) {
+	endpoints := map[serviceEndpoint]struct{}{
+		{name: "printer._ipp._tcp.local.", target: "printer.local.", port: 631}: {},
+	}
+	addresses := map[string][]net.IP{
+		"printer.local.": {
+			net.ParseIP("2001:db8::10"),
+			net.ParseIP("192.0.2.10"),
+		},
+	}
+
+	lines, err := formatPortEntries(endpoints, addresses, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"192.0.2.10:631 printer._ipp._tcp.local",
+		"[2001:db8::10]:631 printer._ipp._tcp.local",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("formatPortEntries() = %#v, want %#v", lines, want)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("formatPortEntries() = %#v, want %#v", lines, want)
+		}
+	}
+}
+
 func TestServiceTypeFromEnumeration(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,14 +33,19 @@ func main() {
 	domain := flag.String("domain", "local.", "DNS-SD domain to browse")
 	decodeUTF8 := flag.Bool("utf8", false, "show UTF-8 encoded host labels as Unicode")
 	showIPs := flag.Bool("ip", false, "show host IP addresses in /etc/hosts format")
+	showPorts := flag.Bool("port", false, "show resolved service IP addresses and ports")
 	flag.Parse()
 
 	if *timeout <= 0 {
 		fmt.Fprintln(os.Stderr, "timeout must be greater than zero")
 		os.Exit(2)
 	}
+	if *showIPs && *showPorts {
+		fmt.Fprintln(os.Stderr, "-ip and -port cannot be used together")
+		os.Exit(2)
+	}
 
-	names, addresses, err := discover(*domain, *timeout, *showIPs)
+	names, addresses, endpoints, err := discover(*domain, *timeout, *showIPs, *showPorts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "mDNS discovery failed:", err)
 		os.Exit(1)
@@ -60,6 +66,23 @@ func main() {
 			return
 		}
 		fmt.Println("# mDNS hosts:")
+		for _, line := range lines {
+			fmt.Println(line)
+		}
+		return
+	}
+
+	if *showPorts {
+		lines, err := formatPortEntries(endpoints, addresses, *decodeUTF8)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "could not decode mDNS name:", err)
+			os.Exit(1)
+		}
+		if len(lines) == 0 {
+			fmt.Println("No mDNS service addresses found.")
+			return
+		}
+		fmt.Println("# mDNS service addresses:")
 		for _, line := range lines {
 			fmt.Println(line)
 		}
@@ -101,10 +124,16 @@ func decodeUTF8DNSName(name string) (string, error) {
 	return strings.Join(labels, ".") + ".", nil
 }
 
-func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, map[string][]net.IP, error) {
+type serviceEndpoint struct {
+	name   string
+	target string
+	port   uint16
+}
+
+func discover(domain string, timeout time.Duration, includeIPs, includePorts bool) ([]string, map[string][]net.IP, map[serviceEndpoint]struct{}, error) {
 	sockets, err := openMulticastSockets()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer closeSockets(sockets)
 
@@ -118,7 +147,7 @@ func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, 
 
 	serviceName := dns.Fqdn(serviceEnumeration + "." + strings.TrimSuffix(domain, "."))
 	if err := sendQuery(sockets, serviceName); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	serviceTypes := make(map[string]struct{})
@@ -133,7 +162,7 @@ func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, 
 			}
 		}
 	}); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	names := make(map[string]struct{})
@@ -141,7 +170,7 @@ func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, 
 		names[dns.Fqdn(serviceType+"."+strings.TrimSuffix(domain, "."))] = struct{}{}
 		queryName := dns.Fqdn(serviceType + "." + strings.TrimSuffix(domain, "."))
 		if err := sendQuery(sockets, queryName); err != nil {
-			return nil, nil, fmt.Errorf("querying %s: %w", queryName, err)
+			return nil, nil, nil, fmt.Errorf("querying %s: %w", queryName, err)
 		}
 	}
 
@@ -152,34 +181,45 @@ func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, 
 	}
 	hosts := make(map[string]string)
 	addresses := make(map[string][]net.IP)
+	serviceInstances := make(map[string]struct{})
+	endpoints := make(map[serviceEndpoint]struct{})
 	if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
 		records := allRecords(message)
 		for _, record := range records {
 			switch rr := record.(type) {
 			case *dns.PTR:
 				if _, ok := serviceNames[dns.Fqdn(strings.ToLower(rr.Hdr.Name))]; ok {
-					names[dns.Fqdn(rr.Ptr)] = struct{}{}
+					instance := dns.Fqdn(rr.Ptr)
+					names[instance] = struct{}{}
+					serviceInstances[strings.ToLower(instance)] = struct{}{}
 				}
 			case *dns.SRV:
 				if rr.Target != "." {
 					target := dns.Fqdn(rr.Target)
 					names[target] = struct{}{}
 					hosts[strings.ToLower(target)] = target
+					if includePorts {
+						endpoints[serviceEndpoint{
+							name:   dns.Fqdn(rr.Hdr.Name),
+							target: target,
+							port:   rr.Port,
+						}] = struct{}{}
+					}
 				}
 			}
 		}
-		if includeIPs {
+		if includeIPs || includePorts {
 			addAddressRecords(records, hosts, addresses)
 		}
 	}); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
-	if includeIPs {
+	if includeIPs || includePorts {
 		for _, host := range hosts {
 			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				if err := sendQueryType(sockets, host, qtype); err != nil {
-					return nil, nil, fmt.Errorf("querying %s for %s: %w", host, dns.TypeToString[qtype], err)
+					return nil, nil, nil, fmt.Errorf("querying %s for %s: %w", host, dns.TypeToString[qtype], err)
 				}
 			}
 		}
@@ -187,8 +227,14 @@ func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, 
 			if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
 				addAddressRecords(allRecords(message), hosts, addresses)
 			}); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
+		}
+	}
+
+	for endpoint := range endpoints {
+		if _, ok := serviceInstances[strings.ToLower(endpoint.name)]; !ok {
+			delete(endpoints, endpoint)
 		}
 	}
 
@@ -197,7 +243,7 @@ func discover(domain string, timeout time.Duration, includeIPs bool) ([]string, 
 		result = append(result, name)
 	}
 	sort.Strings(result)
-	return result, addresses, nil
+	return result, addresses, endpoints, nil
 }
 
 func addAddressRecords(records []dns.RR, hosts map[string]string, addresses map[string][]net.IP) {
@@ -252,6 +298,44 @@ func formatHostEntries(addresses map[string][]net.IP, decodeUTF8 bool) ([]string
 		})
 		for _, ip := range ips {
 			lines = append(lines, ip.String()+" "+name)
+		}
+	}
+	return lines, nil
+}
+
+func formatPortEntries(endpoints map[serviceEndpoint]struct{}, addresses map[string][]net.IP, decodeUTF8 bool) ([]string, error) {
+	services := make([]serviceEndpoint, 0, len(endpoints))
+	for endpoint := range endpoints {
+		services = append(services, endpoint)
+	}
+	sort.Slice(services, func(i, j int) bool {
+		if services[i].name != services[j].name {
+			return services[i].name < services[j].name
+		}
+		if services[i].target != services[j].target {
+			return services[i].target < services[j].target
+		}
+		return services[i].port < services[j].port
+	})
+
+	var lines []string
+	for _, service := range services {
+		name := service.name
+		if decodeUTF8 {
+			decoded, err := decodeUTF8DNSName(name)
+			if err != nil {
+				return nil, err
+			}
+			name = decoded
+		}
+		name = strings.TrimSuffix(name, ".")
+		ips := append([]net.IP(nil), addresses[service.target]...)
+		sort.Slice(ips, func(i, j int) bool {
+			return ips[i].String() < ips[j].String()
+		})
+		for _, ip := range ips {
+			address := net.JoinHostPort(ip.String(), strconv.Itoa(int(service.port)))
+			lines = append(lines, address+" "+name)
 		}
 	}
 	return lines, nil
