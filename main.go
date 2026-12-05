@@ -59,7 +59,7 @@ func main() {
 			fmt.Println("No mDNS IP addresses found.")
 			return
 		}
-		fmt.Println("mDNS hosts:")
+		fmt.Println("# mDNS hosts:")
 		for _, line := range lines {
 			fmt.Println(line)
 		}
