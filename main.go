@@ -150,18 +150,8 @@ func discover(domain string, timeout time.Duration, includeIPs, includePorts boo
 		return nil, nil, nil, err
 	}
 
-	serviceTypes := make(map[string]struct{})
-	if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
-		for _, record := range allRecords(message) {
-			ptr, ok := record.(*dns.PTR)
-			if !ok || !sameDNSName(ptr.Hdr.Name, serviceName) {
-				continue
-			}
-			if serviceType, ok := serviceTypeFromEnumeration(ptr.Ptr, domain); ok {
-				serviceTypes[serviceType] = struct{}{}
-			}
-		}
-	}); err != nil {
+	serviceTypes, err := collectServiceTypes(messages, readErrors, timeout, serviceName, domain)
+	if err != nil {
 		return nil, nil, nil, err
 	}
 
@@ -179,27 +169,94 @@ func discover(domain string, timeout time.Duration, includeIPs, includePorts boo
 		name := dns.Fqdn(serviceType + "." + strings.TrimSuffix(domain, "."))
 		serviceNames[strings.ToLower(name)] = struct{}{}
 	}
-	hosts := make(map[string]string)
-	addresses := make(map[string][]net.IP)
-	serviceInstances := make(map[string]struct{})
-	endpoints := make(map[serviceEndpoint]struct{})
-	if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
+	results, err := collectServiceRecords(messages, readErrors, timeout, serviceNames, includeIPs, includePorts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if includeIPs || includePorts {
+		for _, host := range results.hosts {
+			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+				if err := sendQueryType(sockets, host, qtype); err != nil {
+					return nil, nil, nil, fmt.Errorf("querying %s for %s: %w", host, dns.TypeToString[qtype], err)
+				}
+			}
+		}
+		if len(results.hosts) > 0 {
+			if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
+				addAddressRecords(allRecords(message), results.hosts, results.addresses)
+			}); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+
+	for endpoint := range results.endpoints {
+		if _, ok := results.serviceInstances[strings.ToLower(endpoint.name)]; !ok {
+			delete(results.endpoints, endpoint)
+		}
+	}
+
+	for name := range results.names {
+		names[name] = struct{}{}
+	}
+	result := make([]string, 0, len(names))
+	for name := range names {
+		result = append(result, name)
+	}
+	sort.Strings(result)
+	return result, results.addresses, results.endpoints, nil
+}
+
+func collectServiceTypes(messages <-chan *dns.Msg, readErrors <-chan error, timeout time.Duration, serviceName, domain string) (map[string]struct{}, error) {
+	serviceTypes := make(map[string]struct{})
+	err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
+		for _, record := range allRecords(message) {
+			ptr, ok := record.(*dns.PTR)
+			if !ok || !sameDNSName(ptr.Hdr.Name, serviceName) {
+				continue
+			}
+			if serviceType, ok := serviceTypeFromEnumeration(ptr.Ptr, domain); ok {
+				serviceTypes[serviceType] = struct{}{}
+			}
+		}
+	})
+	return serviceTypes, err
+}
+
+type serviceRecordResults struct {
+	names            map[string]struct{}
+	hosts            map[string]string
+	addresses        map[string][]net.IP
+	serviceInstances map[string]struct{}
+	endpoints        map[serviceEndpoint]struct{}
+}
+
+func collectServiceRecords(messages <-chan *dns.Msg, readErrors <-chan error, timeout time.Duration, serviceNames map[string]struct{}, includeIPs, includePorts bool) (*serviceRecordResults, error) {
+	results := &serviceRecordResults{
+		names:            make(map[string]struct{}),
+		hosts:            make(map[string]string),
+		addresses:        make(map[string][]net.IP),
+		serviceInstances: make(map[string]struct{}),
+		endpoints:        make(map[serviceEndpoint]struct{}),
+	}
+	err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
 		records := allRecords(message)
 		for _, record := range records {
 			switch rr := record.(type) {
 			case *dns.PTR:
 				if _, ok := serviceNames[dns.Fqdn(strings.ToLower(rr.Hdr.Name))]; ok {
 					instance := dns.Fqdn(rr.Ptr)
-					names[instance] = struct{}{}
-					serviceInstances[strings.ToLower(instance)] = struct{}{}
+					results.names[instance] = struct{}{}
+					results.serviceInstances[strings.ToLower(instance)] = struct{}{}
 				}
 			case *dns.SRV:
 				if rr.Target != "." {
 					target := dns.Fqdn(rr.Target)
-					names[target] = struct{}{}
-					hosts[strings.ToLower(target)] = target
+					results.names[target] = struct{}{}
+					results.hosts[strings.ToLower(target)] = target
 					if includePorts {
-						endpoints[serviceEndpoint{
+						results.endpoints[serviceEndpoint{
 							name:   dns.Fqdn(rr.Hdr.Name),
 							target: target,
 							port:   rr.Port,
@@ -209,41 +266,10 @@ func discover(domain string, timeout time.Duration, includeIPs, includePorts boo
 			}
 		}
 		if includeIPs || includePorts {
-			addAddressRecords(records, hosts, addresses)
+			addAddressRecords(records, results.hosts, results.addresses)
 		}
-	}); err != nil {
-		return nil, nil, nil, err
-	}
-
-	if includeIPs || includePorts {
-		for _, host := range hosts {
-			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
-				if err := sendQueryType(sockets, host, qtype); err != nil {
-					return nil, nil, nil, fmt.Errorf("querying %s for %s: %w", host, dns.TypeToString[qtype], err)
-				}
-			}
-		}
-		if len(hosts) > 0 {
-			if err := collectMessages(messages, readErrors, timeout, func(message *dns.Msg) {
-				addAddressRecords(allRecords(message), hosts, addresses)
-			}); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-	}
-
-	for endpoint := range endpoints {
-		if _, ok := serviceInstances[strings.ToLower(endpoint.name)]; !ok {
-			delete(endpoints, endpoint)
-		}
-	}
-
-	result := make([]string, 0, len(names))
-	for name := range names {
-		result = append(result, name)
-	}
-	sort.Strings(result)
-	return result, addresses, endpoints, nil
+	})
+	return results, err
 }
 
 func addAddressRecords(records []dns.RR, hosts map[string]string, addresses map[string][]net.IP) {
