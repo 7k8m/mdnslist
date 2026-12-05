@@ -1,9 +1,9 @@
 # mdnslist
 
-`mdnslist` enumerates DNS-SD service types on active IPv4 multicast interfaces,
-browses each type, and prints the advertised hostnames and service-instance
-domain names. It uses the standard DNS-SD service-enumeration query, so it is
-not limited to a predefined list of service types.
+`mdnslist` enumerates DNS-SD service types on active IPv4 multicast interfaces
+by default, browses each type, and prints the advertised hostnames and
+service-instance domain names. It uses the standard DNS-SD service-enumeration
+query, so it is not limited to a predefined list of service types.
 
 Run it with:
 
@@ -17,6 +17,15 @@ it or `-domain` to browse a different DNS-SD domain:
 
 ```sh
 go run . -timeout 3s -domain local.
+```
+
+Use `-v6i` to browse over IPv6 multicast interfaces instead. Use `-v4i` to
+explicitly select the default IPv4 behavior. The options cannot be used
+together:
+
+```sh
+go run . -v6i
+go run . -v4i
 ```
 
 Use `-utf8` to display hostnames with UTF-8-encoded DNS labels as Unicode:

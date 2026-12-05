@@ -7,6 +7,33 @@ import (
 	"github.com/miekg/dns"
 )
 
+func TestSelectedIPv6Mode(t *testing.T) {
+	tests := []struct {
+		name      string
+		useIPv4   bool
+		useIPv6   bool
+		wantIPv6  bool
+		wantError bool
+	}{
+		{name: "default is IPv4"},
+		{name: "explicit IPv4", useIPv4: true},
+		{name: "IPv6", useIPv6: true, wantIPv6: true},
+		{name: "conflicting options", useIPv4: true, useIPv6: true, wantError: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := selectedIPv6Mode(test.useIPv4, test.useIPv6)
+			if (err != nil) != test.wantError {
+				t.Fatalf("selectedIPv6Mode() error = %v, wantError %t", err, test.wantError)
+			}
+			if err == nil && got != test.wantIPv6 {
+				t.Fatalf("selectedIPv6Mode() = %t, want %t", got, test.wantIPv6)
+			}
+		})
+	}
+}
+
 func TestBuildQueryUsesMulticastDNSQuestion(t *testing.T) {
 	packet, err := buildQuery("_services._dns-sd._udp.local")
 	if err != nil {
