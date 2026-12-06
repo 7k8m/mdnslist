@@ -1,3 +1,5 @@
+// A command-line tool for discovering DNS-SD services
+// over multicast DNS on IPv4 and IPv6 networks.
 package main
 
 import (
